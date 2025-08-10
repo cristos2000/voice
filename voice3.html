@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Mic-Reactive Canvas (Bars • Wave • Particles)</title>
+<style>
+  :root { --bg:#0a0a0a; --fg:#eaeaea; }
+  html, body { margin:0; padding:0; height:100%; background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; touch-action:manipulation; }
+  .wrap { display:grid; grid-template-rows:auto 1fr auto; min-height:100dvh; isolation:isolate; }
+  header, footer { padding:.75rem 1rem; display:flex; gap:.75rem; align-items:center; flex-wrap:wrap; position:relative; z-index:10; }
+  header { border-bottom:1px solid #1b1b1b; }
+  footer { border-top:1px solid #1b1b1b; opacity:.8; font-size:.9rem; }
+  #canvas { width:100%; height:100%; display:block; background:radial-gradient(1200px 800px at 50% 30%, #101014, #070707 60%); position:relative; z-index:0; }
+  .controls { display:inline-flex; gap:.5rem; align-items:center; flex-wrap:wrap; pointer-events:auto; }
+  button, input[type="range"] { background:#141414; color:var(--fg); border:1px solid #2a2a2a; border-radius:.75rem; padding:.6rem .9rem; font-weight:600; }
+  button { cursor:pointer; }
+  .pill { padding:.35rem .65rem; border-radius:999px; background:#111; border:1px solid #262626; font-size:.8rem; cursor:pointer; user-select:none; }
+  .hint { opacity:.8 }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="controls">
+        <button id="toggle">Start</button>
+        <span class="pill" id="modeLabel" title="Tap to switch visualizer">Mode: Bars</span>
+        <label class="pill">Sensitivity <input id="sens" type="range" min="0.25" max="3" step="0.05" value="1" /></label>
+        <label class="pill">Smoothing <input id="smooth" type="range" min="0" max="0.95" step="0.05" value="0.65" /></label>
+      </div>
+      <div class="hint">Tap mode label or canvas to change mode • Higher pitch → lighter colour</div>
+    </header>
+
+    <canvas id="canvas"></canvas>
+
+    <footer>
+      <div>Mic-reactive visuals • Touch friendly • No libs</div>
+      <div class="hint">On mobile, page must be HTTPS (or localhost) for mic permissions.</div>
+    </footer>
+  </div>
+
+<script>
+window.addEventListener('DOMContentLoaded', () => {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const toggleBtn = document.getElementById('toggle');
+  const modeLabel = document.getElementById('modeLabel');
+  const sensEl = document.getElementById('sens');
+  const smoothEl = document.getElementById('smooth');
+
+  const resize = () => {
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    const { clientWidth: w, clientHeight: h } = canvas;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  };
+  new ResizeObserver(resize).observe(canvas);
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let ac, analyser, mediaStream, sourceNode, rafId;
+  let fftSize = 4096, freqData, timeData;
+  const MODES = ['Bars', 'Wave', 'Particles'];
+  let modeIndex = 0;
+  const particles = [], MAX_PARTICLES = 600;
+  let lastPitch = 0;
+
+  function makeAudio(){
+    if (ac) return;
+    ac = new AudioCtx({ latencyHint: 'interactive' });
+    analyser = ac.createAnalyser();
+    analyser.fftSize = fftSize;
+    analyser.smoothingTimeConstant = parseFloat(smoothEl.value);
+    freqData = new Uint8Array(analyser.frequencyBinCount);
+    timeData = new Uint8Array(analyser.fftSize);
+  }
+  function destroyAudio(){
+    cancelAnimationFrame(rafId);
+    if (sourceNode) try{sourceNode.disconnect();}catch(e){}
+    if (analyser) try{analyser.disconnect();}catch(e){}
+    if (mediaStream) mediaStream.getTracks().forEach(t=>t.stop());
+    if (ac) try{ac.close();}catch(e){}
+    ac = analyser = mediaStream = sourceNode = null;
+  }
+  async function start(){
+    makeAudio();
+    if (ac.state === 'suspended') await ac.resume();
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    sourceNode = ac.createMediaStreamSource(mediaStream);
+    sourceNode.connect(analyser);
+    loop();
+  }
+  function stop(){
+    destroyAudio();
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0,0,canvas.clientWidth,canvas.clientHeight);
+  }
+
+  function getPitchHz(){
+    analyser.getByteFrequencyData(freqData);
+    let maxMag = 0, maxIndex = 1;
+    for (let i = 2; i < freqData.length; i++) if (freqData[i] > maxMag) { maxMag = freqData[i]; maxIndex = i; }
+    const hz = maxMag > 2 ? maxIndex * (ac.sampleRate / analyser.fftSize) : 0;
+    lastPitch = lastPitch ? lastPitch*0.75 + hz*0.25 : hz; // smooth pitch
+    return lastPitch;
+  }
+  function getLoudness(){
+    analyser.getByteTimeDomainData(timeData);
+    let sum = 0; for (let i = 0; i < timeData.length; i++){ const d=(timeData[i]-128)/128; sum += d*d; }
+    return Math.sqrt(sum/timeData.length);
+  }
+
+  // Pitch → Hue mapping (low=indigo → high=red) and brightness
+  function colorForPitch(freqHz){
+    const lo=80, hi=2000;
+    const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+    const x = freqHz>0 ? clamp((Math.log2(freqHz)-Math.log2(lo))/(Math.log2(hi)-Math.log2(lo)),0,1) : 0.5; // 0..1
+    const hueLow=230, hueHigh=20; // indigo → red
+    let hue = (hueLow + (hueHigh - hueLow) * x);
+    if (hue < 0) hue += 360; if (hue >= 360) hue -= 360;
+    const light = 25 + x*55; // darker → lighter with pitch
+    const sat = 60 + Math.min(35, Math.pow(x,0.6)*35);
+    return { h:hue, s:sat, l:light, x };
+  }
+  const hsl = (h,s,l,a=1)=>`hsla(${h} ${s}% ${l}% / ${a})`;
+
+  function drawBars(freqHz, loud){
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    const { h:hue, s, l } = colorForPitch(freqHz);
+    ctx.fillStyle = `rgba(0,0,0,${0.15 + (1 - Math.min(1, loud * 2)) * 0.1})`;
+    ctx.fillRect(0,0,w,h);
+    analyser.getByteFrequencyData(freqData);
+    const bars = 64, step = Math.floor(freqData.length/bars), sens=parseFloat(sensEl.value);
+    for(let i=0;i<bars;i++){
+      const v = freqData[i*step]/255;
+      const bw = (w/bars)*0.9, xPos = i*(w/bars)+(w/bars-bw)/2;
+      const bh = Math.pow(v*sens,1.5)*(h*0.9), yPos = h-bh-4;
+      const g = ctx.createLinearGradient(0,yPos,0,yPos+bh);
+      g.addColorStop(0,hsl(hue, s, Math.min(98, l+15)));
+      g.addColorStop(1,hsl((hue+40)%360, s, Math.max(12, l-25)));
+      ctx.fillStyle = g; ctx.fillRect(xPos,yPos,bw,bh);
+    }
+  }
+  function drawWave(freqHz, loud){
+    const w=canvas.clientWidth,h=canvas.clientHeight;
+    const {h:hue,s,l} = colorForPitch(freqHz);
+    ctx.fillStyle='rgba(0,0,0,0.12)'; ctx.fillRect(0,0,w,h);
+    analyser.getByteTimeDomainData(timeData);
+    ctx.lineWidth=2+loud*4; ctx.strokeStyle=hsl(hue,s,l);
+    ctx.beginPath();
+    for(let i=0;i<timeData.length;i++){
+      const v=(timeData[i]-128)/128;
+      const x=(i/(timeData.length-1))*w, y=h*0.5+v*(h*0.35);
+      if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.stroke();
+  }
+  function spawnParticles(n,color){
+    const w=canvas.clientWidth,h=canvas.clientHeight;
+    for(let i=0;i<n && particles.length<MAX_PARTICLES;i++){
+      particles.push({x:Math.random()*w,y:Math.random()*h,vx:(Math.random()-.5)*1.2,vy:(Math.random()-.5)*1.2,life:0,max:60+Math.random()*80,size:1+Math.random()*2,color});
+    }
+  }
+  function drawParticles(freqHz, loud){
+    const w=canvas.clientWidth,h=canvas.clientHeight;
+    const {h:hue,s,l} = colorForPitch(freqHz);
+    ctx.fillStyle='rgba(0,0,0,0.1)'; ctx.fillRect(0,0,w,h);
+    spawnParticles(Math.floor(2+loud*20), hsl(hue,s,l,0.9));
+    const targetY = h*(1-(Math.min(Math.max(freqHz,80),2000)-80)/(2000-80));
+    for(let i=particles.length-1;i>=0;i--){
+      const p=particles[i];
+      p.vx+=(w/2-p.x)*0.0008; p.vy+=(targetY-p.y)*0.0008;
+      p.x+=p.vx*(1+loud*2); p.y+=p.vy*(1+loud*2); p.life++;
+      if(p.x<-5) p.x=w+5; if(p.x>w+5) p.x=-5; if(p.y<-5) p.y=h+5; if(p.y>h+5) p.y=-5;
+      ctx.fillStyle=p.color.replace(/[\d.]+\)$/,'')+(1-p.life/p.max)+')';
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.size+loud*2,0,Math.PI*2); ctx.fill();
+      if(p.life>=p.max) particles.splice(i,1);
+    }
+  }
+
+  function loop(){
+    rafId=requestAnimationFrame(loop);
+    analyser.smoothingTimeConstant=parseFloat(smoothEl.value);
+    const freqHz=getPitchHz(), loud=Math.min(1,getLoudness()*parseFloat(sensEl.value)*1.6);
+    if(MODES[modeIndex]==='Bars') drawBars(freqHz,loud);
+    else if(MODES[modeIndex]==='Wave') drawWave(freqHz,loud);
+    else drawParticles(freqHz,loud);
+  }
+
+  toggleBtn.addEventListener('pointerup', async()=>{
+    if(!ac || !mediaStream){
+      toggleBtn.disabled=true; toggleBtn.textContent='Starting…';
+      try{ await start(); toggleBtn.textContent='Stop'; }catch(e){ alert('Mic permission failed. Use HTTPS on mobile.'); toggleBtn.textContent='Start'; stop(); }
+      toggleBtn.disabled=false;
+    } else { toggleBtn.textContent='Start'; stop(); }
+  });
+
+  function cycleMode(){ modeIndex=(modeIndex+1)%MODES.length; modeLabel.textContent=`Mode: ${MODES[modeIndex]}`; }
+  modeLabel.addEventListener('pointerup', cycleMode);
+  canvas.addEventListener('pointerup', cycleMode);
+
+  const boot=()=>{ resize(); ctx.fillStyle='#000'; ctx.fillRect(0,0,canvas.clientWidth,canvas.clientHeight); ctx.fillStyle='#9aa'; ctx.font='600 16px system-ui'; ctx.fillText('Press Start to grant mic access. Tap mode to change.',16,32); };
+  window.addEventListener('resize',()=>resize());
+  boot();
+});
+</script>
+</body>
+</html>
